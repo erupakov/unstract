@@ -10,7 +10,10 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from agent_kv.constants import STAGE_NAMES_BY_EXTRACTOR
+from agent_kv.constants import (
+    LLM_WHISPERER_ADAPTER_ID,
+    STAGE_NAMES_BY_EXTRACTOR,
+)
 from agent_kv.dispatch import DispatchError, dispatch_cancelled_webhook, dispatch_job
 from agent_kv.exceptions import (
     EngineUnavailable,
@@ -85,13 +88,30 @@ def _status_document(job) -> dict:
         # chose them and is paying for them: a run naming the wrong `llm` id
         # produces a correct-looking result at a different price, and without
         # this the only record is in `usage_v2`, which the caller cannot read.
-        # `{}` for an env-configured extractor.
+        # `{}` only for a job predating the field. Both shipped extractors
+        # now require all three roles, so a new job always carries them.
         "adapters": job.adapters or {},
         "created_at": job.created_at.isoformat() if job.created_at else None,
         "started_at": job.dispatched_at.isoformat() if job.dispatched_at else None,
         "completed_at": job.completed_at.isoformat() if job.completed_at else None,
         "pages_total": job.pages_total,
     }
+    # Echoed back because `custom_data` was accepted-and-ignored before this: a
+    # caller had no way to confirm the API had received what they sent, let
+    # alone that it had been substituted into the instructions. Omitted
+    # entirely for a job that sent none, so a caller who does not use the
+    # feature sees the document they saw before it existed.
+    if job.custom_data:
+        doc["custom_data"] = job.custom_data
+
+    # Only when a queue was named: its absence is the honest statement that
+    # this job has nothing to do with review.
+    if job.hitl_queue_name:
+        doc["hitl_queue_name"] = job.hitl_queue_name
+    # Only once a push has actually landed: it is the `{class}` the
+    # approved-results endpoint needs, and before that there is nothing to read.
+    if job.hitl_queue_class:
+        doc["hitl_queue_class"] = job.hitl_queue_class
     if job.status == JobStatus.FAILED:
         doc["error"] = job.error
     return doc
@@ -237,6 +257,7 @@ def _dispatch_or_fail(job, org_id: str, entry: dict, options: dict) -> Response 
             schema=entry["keys"],
             options=options,
             adapters=entry.get("adapters") or {},
+            custom_data=job.custom_data,
         )
     except DispatchError:
         logger.exception("agent-kv dispatch failed for job %s", job.id)
@@ -261,7 +282,7 @@ def _sync_wait_response(job, wait: float) -> Response | None:
     while time.monotonic() < deadline:
         job.refresh_from_db()
         if job.status in AgentKVJob.TERMINAL:
-            # A concurrent `DELETE /agent-kv/{job_id}` while this request is
+            # A concurrent `DELETE /api/v1/agentic-extract/{job_id}` while this request is
             # still waiting purges the job, and this is the second reader of a
             # stored result -- so it owes the same answer `JobResultView` gives
             # a purged job, for the same reason. Without it, the one caller who
@@ -511,6 +532,31 @@ def _resolved_adapters(entry: dict, agent_kv_key) -> dict:
                     )
                 }
             )
+        # Highlight data comes from LLMWhisperer's line metadata and from
+        # nowhere else: `enable_highlight` on that adapter sets both
+        # `ADD_LINE_NOS` and `INCLUDE_LINE_CONFIDENCE` and then fetches
+        # `get_highlight_data` (`sdk1/.../llm_whisperer_v2/src/helper.py`). No
+        # other x2text adapter has that path, so highlight on one of them would
+        # return an empty block on a job the caller asked for it on.
+        #
+        # Refused at submit, naming the adapter, for the same reason every
+        # other gate in this function is: before staging, before a slot, before
+        # anything is billed. Same rule Prompt Studio states as
+        # "LLMWhisperer only".
+        if (
+            role == "x2text"
+            and (entry.get("options") or {}).get("enable_highlight")
+            and adapter.adapter_id != LLM_WHISPERER_ADAPTER_ID
+        ):
+            raise ValidationError(
+                {
+                    "options": (
+                        "enable_highlight requires an LLMWhisperer x2text "
+                        f"adapter; '{adapter.adapter_name}' cannot produce "
+                        "highlight or confidence data"
+                    )
+                }
+            )
         # Deprecated: removed from the SDK registry, so resolving it raises
         # `InValidAdapterId` (adapter_processor.py:120) deep inside the engine
         # and surfaces to the caller as a mid-run extraction failure on a job
@@ -576,6 +622,7 @@ class SubmitView(APIView):
             pages_total=serializer.pages_total,
             tags=v["tags"],
             custom_data=v["custom_data"],
+            hitl_queue_name=v.get("hitl_queue_name", ""),
             webhook_url=v["webhook_url"],
             expires_at=timezone.now() + timedelta(days=settings.AGENT_KV_RESULT_TTL_DAYS),
         )
@@ -633,16 +680,22 @@ class ValidateView(APIView):
     """Dry-run schema compile. **NOT ROUTED ON THIS DEPLOYMENT.**
 
     ``execution_urls.py`` deliberately omits this view, and that file carries
-    the full rationale. The short version: it compiles a `kv` keys schema and
-    does nothing else, and `kv` is the one extractor this build refuses
-    (``EXTRACTOR_ROUTES`` carries `table` only), so publishing it would
-    advertise validation for an extractor every submit 400s. The `table`
-    extractor's ``keys`` is ``{"target_table": ...}``, validated by
+    the full rationale. It compiles a `kv` keys schema and does nothing else.
+    The `table` extractor's ``keys`` is ``{"target_table": ...}``, validated by
     ``TableKeysSerializer`` at submit instead.
 
-    Kept in the tree, not deleted: restoring the endpoint is one line in
-    ``execution_urls.py``, and deleting it would force a content merge in the
-    file the branch carrying the KV engine rewrites most.
+    **Its original reason for being unpublished no longer holds, and routing it
+    is now an open decision rather than a blocked one.** That reason was that
+    `kv` was the one extractor this build refused, so publishing this would
+    advertise validation for an extractor every submit 400s. `kv` is routable
+    now, so the endpoint would validate something a caller can actually run.
+
+    It stays unrouted because publishing it is a separate decision from
+    enabling the extractor: it is a new public, rate-limited, key-authenticated
+    surface, and whoever wants it should weigh that rather than acquire it as a
+    side effect. Routing it is one line in ``execution_urls.py``, and
+    ``test_validate_is_not_a_public_route_on_this_deployment`` will fail
+    deliberately when someone adds it -- read its message and update it.
 
     So read the code below as dormant. Nothing reaches it but the unit tests
     that keep it honest -- in particular, it is NOT a live surface for the

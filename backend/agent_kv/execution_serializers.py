@@ -1,6 +1,8 @@
 """Submit-time validation: every §6.1 cap lives here, before any paid work."""
 
 import json
+import logging
+import re
 import tempfile
 
 import magic
@@ -8,15 +10,24 @@ import pdfplumber
 from django.conf import settings
 from rest_framework import serializers
 
-from agent_kv.constants import EXTRACTOR_ROUTES, TABLE_EXTRACTOR_NAME, V1_EXTRACTOR_NAME
+from agent_kv import custom_data
+from agent_kv.constants import (
+    EXTRACTOR_ROUTES,
+    HITL_QUEUE_NAME_RE,
+    TABLE_EXTRACTOR_NAME,
+    V1_EXTRACTOR_NAME,
+)
 from unstract.agent_kv_schema import SchemaError, compile_schema
 from unstract.core.mime_gate import (
     INCONCLUSIVE_MIME_TYPES,
+    ZIP_CANDIDATE_MIME_TYPES,
     identify_zip_container,
     resolve_inconclusive_mime_type,
 )
 from unstract.core.network.ssrf import webhook_url_refusal
 from unstract.sdk1.constants import AdapterTypes
+
+logger = logging.getLogger(__name__)
 
 # Images are deliberately ABSENT, and that is a cross-repo contract, not an
 # oversight. The cloud engine's `_build_agent_graph` (agentic_kv
@@ -64,10 +75,123 @@ EXTRACTION_MODES = ("whole-doc", "per-page")
 SUPPORTED_EXTRACTORS = tuple(EXTRACTOR_ROUTES)
 
 
+#: Sentinel for an extractor that needs no deployment flag.
+_UNGATED = object()
+
+#: Distinct from `_UNGATED`: "nobody decided", which refuses. Keeping them
+#: separate is the whole point -- one sentinel for both made a forgotten entry
+#: indistinguishable from a deliberate no-gate decision.
+_NO_DECISION = object()
+
+#: Which setting, if any, gates each ROUTED extractor's acceptance at submit.
+#:
+#: A TABLE rather than an `if`, for one reason: `constants.py`'s
+#: add-an-extractor checklist names "its entry in the acceptance gate" as a
+#: step, and an `if` on one hard-coded name gives that step nowhere to go. An
+#: earlier revision was exactly that `if`, subtracting `V1_EXTRACTOR_NAME` --
+#: so a third extractor was accepted by DEFAULT the moment it was routed,
+#: which is verbatim the 202-into-an-undrained-queue shape
+#: `settings/base.py` calls the worst available.
+#:
+#: `_UNGATED` is explicit, not an omission: `table` ships accepted everywhere
+#: and says so here. `test_every_routed_extractor_has_a_gate_entry` derives
+#: the requirement from `EXTRACTOR_ROUTES`, the way the queue wiring and the
+#: billing backstop already do, so adding a route without deciding its gate
+#: fails a test rather than silently defaulting to open.
+_EXTRACTOR_ENABLE_FLAGS: dict[str, object] = {
+    V1_EXTRACTOR_NAME: "AGENT_KV_KV_EXTRACTOR_ENABLED",
+    TABLE_EXTRACTOR_NAME: _UNGATED,
+}
+
+
+#: Wiring faults below are static properties of `_EXTRACTOR_ENABLE_FLAGS`, not
+#: of a request, but `enabled_extractors()` is called per submit -- so logging
+#: them unguarded emitted one ERROR per request, unbounded, straight into
+#: Sentry at request rate. Keyed by (extractor, kind) so a second, different
+#: fault is still reported. Same reasoning as `tasks._CAPS_LOGGED`, which this
+#: PR added for an equivalent operator message.
+_WIRING_FAULTS_LOGGED: set[tuple[str, str]] = set()
+
+
+def _log_wiring_fault_once(kind: str, name: str, *args) -> None:
+    key = (name, kind)
+    if key in _WIRING_FAULTS_LOGGED:
+        return
+    _WIRING_FAULTS_LOGGED.add(key)
+    logger.error(*args)
+
+
+def enabled_extractors() -> tuple[str, ...]:
+    """The routed extractors this deployment will ACCEPT at submit.
+
+    `SUPPORTED_EXTRACTORS` is what is ROUTED -- it says where an extractor's
+    work would be dispatched. That is not the same question as whether anything
+    DRAINS the queue it names, and the backend cannot see the worker fleet's
+    subscription list: `SubmitView`'s `get_plugin("agent_kv")` probe is
+    per-deployment, so it is already truthy wherever `table` shipped and tells
+    us nothing about `kv`.
+
+    Read per call rather than at import, so a deployment's setting -- and a
+    test's `override_settings` -- is the thing that decides, not the order the
+    module happened to be imported in.
+    """
+    enabled = []
+    for name in SUPPORTED_EXTRACTORS:
+        # One lookup, and a MISSING entry refuses. An earlier version used
+        # `.get(name, _UNGATED)`, which made the no-decision case accept
+        # everywhere -- and because `or` short-circuits, the `[name]` lookup
+        # that would have raised was unreachable. That is the
+        # 202-into-an-undrained-queue shape this table exists to prevent, so
+        # the structure has to carry it rather than the derived test alone.
+        gate = _EXTRACTOR_ENABLE_FLAGS.get(name, _NO_DECISION)
+        if gate is _NO_DECISION:
+            _log_wiring_fault_once(
+                "no-decision",
+                name,
+                "agent_kv: extractor %r is routed but has no entry in "
+                "_EXTRACTOR_ENABLE_FLAGS; refusing it at submit. Add a setting "
+                "name to gate it, or _UNGATED to accept it everywhere.",
+                name,
+            )
+            continue
+        if gate is _UNGATED:
+            enabled.append(name)
+            continue
+        # `getattr(settings, gate, False)` conflated two different things, one
+        # level below the conflation `_NO_DECISION` was introduced to end: a
+        # setting this deployment does not define read exactly like a flag
+        # deliberately set false. The operator then sets the variable, nothing
+        # changes, and the refusal message tells them the extractor "is not
+        # enabled" -- which is the opposite of the truth, because they did
+        # enable it.
+        #
+        # A derived test cannot close this: `override_settings` FABRICATES the
+        # attribute on the settings object whether or not the settings module
+        # defines it, so every `@override_settings(AGENT_KV_..._ENABLED=...)`
+        # case here passes against a settings module that never declares the
+        # name. Verified by probe. So the check has to be at runtime.
+        if not hasattr(settings, gate):
+            _log_wiring_fault_once(
+                "undefined-setting",
+                name,
+                "agent_kv: extractor %r is gated on setting %r, which this "
+                "deployment's settings do not define; refusing it at submit. "
+                "This is a wiring bug, NOT the operator's flag being off -- "
+                "setting %s in the environment will not change it.",
+                name,
+                gate,
+                gate,
+            )
+            continue
+        if getattr(settings, gate):
+            enabled.append(name)
+    return tuple(enabled)
+
+
 def _classify_path(path: str) -> str:
     """Classify a staged file, looking inside a zip when that is all we get."""
     mime_type = magic.from_file(path, mime=True)
-    if mime_type == "application/zip":
+    if mime_type in ZIP_CANDIDATE_MIME_TYPES:
         try:
             return identify_zip_container(path) or mime_type
         except Exception:
@@ -125,6 +249,15 @@ class KVOptionsSerializer(serializers.Serializer):
     key_notes = serializers.CharField(
         required=False, allow_blank=True, default="", max_length=10_000
     )
+    enable_highlight = serializers.BooleanField(required=False, default=False)
+    enable_word_confidence = serializers.BooleanField(required=False, default=False)
+
+    def validate_enable_highlight(self, v):
+        if v and not settings.AGENT_KV_HIGHLIGHT_ENABLED:
+            raise serializers.ValidationError(
+                "highlight data is not available on this deployment yet"
+            )
+        return v
 
     def validate_calculations(self, v):
         if v and not settings.AGENT_KV_CALCULATIONS_ENABLED:
@@ -154,6 +287,21 @@ class KVOptionsSerializer(serializers.Serializer):
             raise serializers.ValidationError(
                 f"unknown options for extractor 'kv': {sorted(unknown)}"
             )
+        # Word confidence is meaningless without the line metadata highlight
+        # fetches, and Prompt Studio forces it off for the same reason rather
+        # than erroring (`answer_prompt.py`). Here it is a 400: that path is a
+        # UI toggle a user can see, this is an API field a caller set on
+        # purpose, and silently ignoring it would return a result missing data
+        # they asked for with nothing saying why.
+        if data.get("enable_word_confidence") and not data.get("enable_highlight"):
+            raise serializers.ValidationError(
+                {
+                    "enable_word_confidence": (
+                        "requires enable_highlight: word confidence is derived "
+                        "from the highlight line metadata"
+                    )
+                }
+            )
         return data
 
 
@@ -162,7 +310,29 @@ class TableOptionsSerializer(serializers.Serializer):
 
     Deliberately a subset of what the IDE path accepts: `output_path` and the
     IDE callback hints (`prompt_key`, `doc_name`) are meaningless on the blind
-    API, and `enable_highlight` has no consumer there.
+    API.
+
+    **`enable_highlight` is free on this extractor too**, which an earlier
+    version of this docstring got wrong. It claimed the engine's
+    `HighlightValidator` ("Agent 3.5", LLM-based row-to-line matching) made
+    the option cost a per-page LLM call. Agent 3.5 is real and is one
+    LLM call per page, but it runs only when `RunnerConfig.highlight_validator`
+    is set, and the blind API's binding never constructs one -- it is an IDE
+    stage. The OCR fetch is unconditional on both extractors. So what the flag
+    turns on is the deterministic row-to-line mapping the engine was already
+    computing and discarding.
+
+    These flags stay per-extractor anyway, because what they RETURN differs:
+    `kv` attaches a box and a confidence to each key, `table` returns one
+    mapping for the whole table.
+
+    **`enable_word_confidence` is not offered here**, unlike on `kv`. Per-word
+    confidence arrives from the OCR as one list per line of the extracted
+    text, so attaching it to a value needs that value's line numbers -- which
+    `kv` has on `KeyResult.line_start`/`line_end` and the table result does
+    not: `table` emits coordinates only.
+    Refused rather than accepted-and-ignored: a caller who set it would
+    otherwise get a result with no confidence in it and nothing saying why.
 
     **`enable_header_mapping` changes the result shape.** With it off, the
     engine returns `output.tables` as a flat list of row dicts. With it on, the
@@ -183,6 +353,14 @@ class TableOptionsSerializer(serializers.Serializer):
     number_format = serializers.ChoiceField(
         required=False, choices=("US", "EU"), default="US"
     )
+    enable_highlight = serializers.BooleanField(required=False, default=False)
+
+    def validate_enable_highlight(self, v):
+        if v and not settings.AGENT_KV_HIGHLIGHT_ENABLED:
+            raise serializers.ValidationError(
+                "highlight data is not available on this deployment yet"
+            )
+        return v
 
     def validate(self, data):
         # Same reason KVOptionsSerializer rejects unknowns: DRF drops them
@@ -190,6 +368,20 @@ class TableOptionsSerializer(serializers.Serializer):
         # discarded and the job would run with a configuration the caller
         # never asked for.
         unknown = set(self.initial_data) - set(self.fields)
+        # `enable_word_confidence` IS a real option -- on `kv`. Named
+        # explicitly so a caller who sent it to the wrong extractor is told
+        # that, rather than reading "unknown option" for a field they can see
+        # documented. See the class docstring for why `table` cannot serve it.
+        if "enable_word_confidence" in unknown:
+            raise serializers.ValidationError(
+                {
+                    "enable_word_confidence": (
+                        "not supported by the 'table' extractor: per-word "
+                        "confidence is attached using a value's line numbers, "
+                        "which table rows do not carry. Available on 'kv'."
+                    )
+                }
+            )
         if unknown:
             raise serializers.ValidationError(
                 f"unknown options for extractor '{TABLE_EXTRACTOR_NAME}': "
@@ -226,7 +418,33 @@ _OPTIONS_SERIALIZERS = {
 }
 
 
-class TableAdaptersSerializer(serializers.Serializer):
+class _ThreeRoleAdaptersSerializer(serializers.Serializer):
+    """Shared base: the three platform adapter roles both extractors run on.
+
+    `extractor_name` is only used to name the extractor in the unknown-field
+    error, so a knob aimed at the wrong extractor says which one it was aimed
+    at. Subclasses set it; the field set and the validate() below are
+    identical, because the two engines need the same three roles for the same
+    reasons (see `TableAdaptersSerializer` for those reasons in full).
+    """
+
+    extractor_name = ""
+
+    llm = serializers.UUIDField()
+    lite_llm = serializers.UUIDField()
+    x2text = serializers.UUIDField()
+
+    def validate(self, data):
+        unknown = set(self.initial_data) - set(self.fields)
+        if unknown:
+            raise serializers.ValidationError(
+                f"unknown adapters for extractor '{self.extractor_name}': "
+                f"{sorted(unknown)}"
+            )
+        return data
+
+
+class TableAdaptersSerializer(_ThreeRoleAdaptersSerializer):
     """The platform adapters the `table` extractor runs on.
 
     **Why the caller names adapters rather than the operator configuring env
@@ -251,26 +469,55 @@ class TableAdaptersSerializer(serializers.Serializer):
     highest-volume stage.
     """
 
-    llm = serializers.UUIDField()
-    lite_llm = serializers.UUIDField()
-    x2text = serializers.UUIDField()
+    extractor_name = TABLE_EXTRACTOR_NAME
 
-    def validate(self, data):
-        unknown = set(self.initial_data) - set(self.fields)
-        if unknown:
-            raise serializers.ValidationError(
-                f"unknown adapters for extractor '{TABLE_EXTRACTOR_NAME}': "
-                f"{sorted(unknown)}"
-            )
-        return data
+
+class KVAdaptersSerializer(_ThreeRoleAdaptersSerializer):
+    """The platform adapters the `kv` extractor runs on.
+
+    Identical to the table extractor's three roles, and for the same reason:
+    the KV engine needs an advanced LLM, a cheaper one for per-page work, and
+    an OCR source. The rationale in `TableAdaptersSerializer` applies verbatim.
+
+    **The KV path was env-credentialed until the adapter migration**, on one
+    operator LLM key and one operator LLMWhisperer key shared by every org.
+    It now resolves the caller's own adapters exactly as the table path does,
+    which is what lets both extractors live behind one API with one selector
+    rather than two credential models. The executor enforces the same three
+    roles on its side (`agentic_kv.constants.ParamKeys.REQUIRED_ADAPTERS`) and
+    fails the job naming whichever is missing; this serializer is what turns
+    that into a 400 at submit instead, before a concurrency slot is taken and
+    before staging is billed.
+    """
+
+    extractor_name = V1_EXTRACTOR_NAME
 
 
 #: Each extractor's own `adapters` validator, and which `AdapterTypes` each
-#: role must be. An extractor absent from this table takes no adapters -- `kv`
-#: is env-configured (`extraction_seams.ExtractionConfig`) and deliberately
-#: stays that way for now, so the two credential models coexist: one extractor
-#: per model, never both for one extractor.
+#: role must be. An extractor absent from this table takes no adapters at all
+#: and a supplied `adapters` block is a 400 (`_validated_adapter_shape`).
+#:
+#: Both shipped extractors are present, which is the point: there is no longer
+#: one env-credentialed extractor and one adapter-credentialed one. `kv` joined
+#: this table with the adapter migration. Note what the refusal actually was
+#: while it was absent: NOT "takes no adapters" -- `kv` was not in
+#: `EXTRACTOR_ROUTES` either, so `SUPPORTED_EXTRACTORS` was `('table',)` and
+#: `validate_name` rejected the entry as an unknown extractor before
+#: `_validated_adapter_shape` ever ran. The engine ran on operator credentials
+#: for callers who had it enabled by other means.
+#:
+#: The roles here must stay a superset of what each executor requires, or a
+#: submit passes and the job fails mid-run: `agentic_kv` enforces
+#: `ParamKeys.REQUIRED_ADAPTERS` and `agentic_table` its `API_REQUIRED_ADAPTERS`.
 _ADAPTERS_SERIALIZERS = {
+    V1_EXTRACTOR_NAME: (
+        KVAdaptersSerializer,
+        {
+            "llm": AdapterTypes.LLM,
+            "lite_llm": AdapterTypes.LLM,
+            "x2text": AdapterTypes.X2TEXT,
+        },
+    ),
     TABLE_EXTRACTOR_NAME: (
         TableAdaptersSerializer,
         {
@@ -333,11 +580,19 @@ class ExtractorSerializer(serializers.Serializer):
     options = serializers.DictField(required=False, default=dict)
 
     def validate_name(self, v):
-        if v not in SUPPORTED_EXTRACTORS:
+        enabled = enabled_extractors()
+        if v in enabled:
+            return v
+        # Routed but not enabled here. Say so rather than reporting it as
+        # unknown: "unknown" sends an integrator looking for a typo, and the
+        # deployment -- not the request -- is what has to change.
+        if v in SUPPORTED_EXTRACTORS:
             raise serializers.ValidationError(
-                f"unknown extractor '{v}'; supported: {list(SUPPORTED_EXTRACTORS)}"
+                f"extractor '{v}' is not enabled on this deployment"
             )
-        return v
+        raise serializers.ValidationError(
+            f"unknown extractor '{v}'; supported: {list(enabled)}"
+        )
 
     def _validated_keys(self, name: str, spec):
         """Validate `keys` for the extractor named by the VALIDATED `name`.
@@ -356,7 +611,7 @@ class ExtractorSerializer(serializers.Serializer):
         and then failed at the executor.
 
         Branching on `data["name"]` in ``validate()`` means the name is trimmed
-        and already checked against ``SUPPORTED_EXTRACTORS`` exactly once.
+        and already checked against ``enabled_extractors()`` exactly once.
         """
         keys_cls = _KEYS_SERIALIZERS.get(name)
         if keys_cls is not None:
@@ -433,9 +688,66 @@ class SubmitSerializer(serializers.Serializer):
         max_length=20,
     )
     custom_data = serializers.JSONField(required=False, default=None, allow_null=True)
+    # Mirrors the documented `hitl_queue_name` on API deployments, same name and
+    # same type, so a caller who knows that feature knows this one. Naming a
+    # queue is the whole opt-in: absent means no review push.
+    hitl_queue_name = serializers.CharField(
+        required=False, allow_blank=False, default="", max_length=50
+    )
     webhook_url = serializers.URLField(
         required=False, allow_blank=True, default="", max_length=1024
     )
+
+    def validate_custom_data(self, value):
+        """A JSON object, capped.
+
+        `api_v2.serializers.validate_custom_data` checks only that it is a
+        dict, which is where the object rule comes from -- but it caps nothing,
+        so the cap here is modelled on `calculations` instead. Three reasons it
+        needs one: the value is stored on the job row, echoed in every status
+        and result response for the life of the job, and substituted into
+        prompt text that is then sent to a model and billed by token.
+
+        Arrays and scalars are refused rather than coerced. `{{custom_data.x}}`
+        is a dotted-path lookup, so a non-object has no addressable key and
+        every placeholder referencing it would fail at submit anyway -- a
+        clear 400 on the container beats a confusing one on each key.
+        """
+        if value is None:
+            return value
+        if not isinstance(value, dict):
+            raise serializers.ValidationError(
+                "custom_data must be a JSON object (not an array or a scalar): "
+                "`{{custom_data.<key>}}` addresses it by key"
+            )
+        size = len(json.dumps(value).encode("utf-8"))
+        if size > settings.AGENT_KV_MAX_CUSTOM_DATA_BYTES:
+            raise serializers.ValidationError(
+                f"custom_data is {size} bytes, over the "
+                f"{settings.AGENT_KV_MAX_CUSTOM_DATA_BYTES}-byte limit"
+            )
+        return value
+
+    def validate_hitl_queue_name(self, value):
+        """Refused when the feature is off, rather than accepted and dropped.
+
+        That is the exact failure `custom_data` itself shipped with: accepted
+        by the serializer, stored, and never reaching anything. A caller who
+        names a queue on a deployment without HITL would otherwise get a 202
+        and no review, with nothing in the response saying so.
+        """
+        if not value:
+            return value
+        if not settings.AGENT_KV_HITL_ENABLED:
+            raise serializers.ValidationError(
+                "human review is not available on this deployment"
+            )
+        if not re.fullmatch(HITL_QUEUE_NAME_RE, value):
+            raise serializers.ValidationError(
+                "hitl_queue_name may contain only letters, digits, hyphens and "
+                "underscores, and must be 1-50 characters"
+            )
+        return value
 
     def validate_webhook_url(self, value):
         """Refuse at submit what the sink will refuse at delivery.
@@ -467,7 +779,7 @@ class SubmitSerializer(serializers.Serializer):
         reason = webhook_url_refusal(value, allowed_schemes=("https",), resolve=False)
         if reason is not None:
             raise serializers.ValidationError(
-                "webhook_url must be an https URL on a public host " f"({reason})"
+                f"webhook_url must be an https URL on a public host ({reason})"
             )
         return value
 
@@ -618,4 +930,54 @@ class SubmitSerializer(serializers.Serializer):
                 )
         # Excel: no page concept pre-OCR (spec §6.1); pages_total stays None,
         # size cap already enforced; the engine enforces the post-OCR cap.
+        # Substitute `{{custom_data.*}}` in the instruction text, HERE rather
+        # than in the engines. Both halves are in this one request, so a
+        # missing key is a 400 before anything is staged, slotted or billed --
+        # the workflow executor resolves engine-side and has to, because there
+        # the data is on a deployment and the prompt on a tool.
+        #
+        # Entries are replaced wholesale with their resolved copies, so what
+        # reaches `dispatch_job` is final text and the engines need no
+        # knowledge of `custom_data` at all.
+        entries = data.get("extractors") or []
+        if any(custom_data.entry_references(e) for e in entries):
+            try:
+                resolved = [
+                    custom_data.resolve_entry(e, data.get("custom_data")) for e in entries
+                ]
+            except custom_data.MissingCustomDataKey as e:
+                # Built from the exception's own fields rather than `str(e)`:
+                # the message is ours either way, but passing the exception
+                # object into the response body is what CodeQL flags as
+                # information exposure, and there is nothing here that needs
+                # the object.
+                raise serializers.ValidationError(
+                    {"custom_data": e.message_for_caller()}
+                ) from e
+
+            # **Re-measured AFTER substitution, against the same cap.**
+            # `validate_extractors` measures the payload as SENT, which is the
+            # template; substitution then expands it by up to the whole
+            # `custom_data` allowance PER PLACEHOLDER. A 256 KiB `extractors`
+            # holding ~10,000 copies of `{{custom_data.x}}` against a
+            # 20,000-byte value resolves to hundreds of megabytes -- all of it
+            # held in memory, dispatched, and billed as prompt text, from a
+            # request where both halves were individually within their limits.
+            #
+            # The cap is the one the caller was already told about, so this
+            # adds no knob; the message says the size is the resolved one,
+            # because a payload that measured 200 KiB being refused for being
+            # too large is otherwise baffling.
+            size = len(json.dumps(resolved, ensure_ascii=False).encode("utf-8"))
+            if size > settings.AGENT_KV_MAX_SCHEMA_BYTES:
+                raise serializers.ValidationError(
+                    {
+                        "extractors": f"extractors resolves to {size} bytes after "
+                        f"custom_data substitution; max is "
+                        f"{settings.AGENT_KV_MAX_SCHEMA_BYTES}. Shorten the "
+                        "substituted values or the number of placeholders"
+                    }
+                )
+            data["extractors"] = resolved
+
         return data
